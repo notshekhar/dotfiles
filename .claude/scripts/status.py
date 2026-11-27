@@ -329,7 +329,7 @@ def load_config():
             cfg = json.load(f)
     except Exception:
         cfg = {}
-    style = cfg.get("style") if cfg.get("style") in STYLES else "cute"
+    style = cfg.get("style") if cfg.get("style") in STYLES else "petal"
     color = cfg.get("color") if cfg.get("color") in COLORS else "pink"
     return style, color
 

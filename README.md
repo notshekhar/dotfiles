@@ -11,7 +11,7 @@ My Mac setup: Neovim (LazyVim), Zed, Ghostty, zsh.
 | `zed/settings.json`, `zed/keymap.json` | `~/.config/zed/` | Zed set up to feel like Cursor: Cursor keymap + multi-cursor, peek-style definition/references popup, Cursor Dark colours, Material icons, alt-q formats with Prettier |
 | `zshrc` | `~/.zshrc` | oh-my-zsh, autosuggestions, syntax highlighting, fzf, zoxide, `vi`/`vim` → nvim, prompt timer |
 | `.tmux.conf` | `~/.tmux.conf` | tmux config |
-| `.claude/scripts/status.py` | `~/.claude/scripts/status.py` | Claude Code status line: model + effort, folder, branch, session + today cost, context bar, session tokens, session time, mood. `python3 status.py --style cute\|petal` or `--color pink\|blossom\|sakura` to switch |
+| `.claude/scripts/status.py` | `~/.claude/scripts/status.py` | Claude Code status line: model + effort, folder, branch, session + today cost, context bar, session tokens, session time, mood. Clean `petal` style by default; `python3 status.py --style cute\|petal` or `--color pink\|blossom\|sakura` to switch |
 | `Brewfile` | — | every brew/cask dependency |
 | `install.sh` | — | one-command bootstrap |
 
