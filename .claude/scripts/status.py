@@ -5,6 +5,10 @@ import os
 import hashlib
 import re
 import subprocess
+import unicodedata
+import glob
+import fcntl
+import tempfile
 from datetime import datetime
 
 RESET = "\033[0m"
@@ -126,6 +130,181 @@ def mood(session_id):
     return MOODS[int(hashlib.md5(key.encode()).hexdigest(), 16) % len(MOODS)]
 
 
+# ── shared state files 🗂 ─────────────────────────────────────────────────────
+def update_state(path, change):
+    # Several sessions refresh at once, so the read-modify-write runs under a lock
+    # (or one session drops another's entry), and the write is a rename so a
+    # reader never sees half a file.
+    with open(path + ".lock", "w") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        state = change(read_state(path))
+        fd, tmp = tempfile.mkstemp(dir=os.path.dirname(path))
+        with os.fdopen(fd, "w") as f:
+            json.dump(state, f)
+        os.replace(tmp, path)
+        return state
+
+
+def read_state(path):
+    try:
+        with open(path) as f:
+            state = json.load(f)
+    except Exception:
+        return {}
+    return state if isinstance(state, dict) else {}
+
+
+# ── today's spend 💸 ──────────────────────────────────────────────────────────
+# Claude only reports the running session's cost, so every session records its
+# latest total here and "today" is the sum. A session that was already running
+# at midnight counts only what it spent after midnight.
+LEDGER = os.path.expanduser("~/.claude/scripts/status-cost.json")
+
+
+def record_session_cost(ledger, today, session_id, cost):
+    if ledger.get("date") != today:
+        ledger = start_day(ledger, today)
+    entry = ledger["sessions"].setdefault(session_id, {"start": 0, "now": cost})
+    if cost < entry["now"]:
+        # a resumed session restarts its counter at 0; keep what it already spent today
+        entry["start"] -= entry["now"]
+    entry["now"] = cost
+    entry.pop("carried", None)
+    return ledger
+
+
+def start_day(ledger, today):
+    # What a live session spent so far belongs to yesterday, so it carries over
+    # with start = now. A carried session that never refreshed all day has ended
+    # and is dropped at the next rollover, so the file doesn't grow forever.
+    return {"date": today, "sessions": {
+        sid: {"start": s.get("now", 0), "now": s.get("now", 0), "carried": True}
+        for sid, s in ledger.get("sessions", {}).items()
+        if not s.get("carried")
+    }}
+
+
+def today_cost(session_id, cost):
+    if not session_id:
+        return cost
+    try:
+        today = str(datetime.now().date())
+        ledger = update_state(LEDGER, lambda l: record_session_cost(l, today, session_id, cost))
+        return sum(max(0, s["now"] - s["start"]) for s in ledger["sessions"].values())
+    except Exception:
+        return cost
+
+
+# ── session tokens 🍬 ─────────────────────────────────────────────────────────
+# The context window only shows what's in context now; the session's real
+# in/out totals live in its transcript (plus its subagents' transcripts). Those
+# grow to many MB, so each file's running total and read offset are kept here
+# and a refresh parses only the lines appended since the last one.
+TOKEN_ROLLUP = os.path.expanduser("~/.claude/scripts/status-tokens.json")
+INPUT_KEYS = ("input_tokens", "cache_creation_input_tokens", "cache_read_input_tokens")
+# A streamed reply is written as several lines repeating the same message id and
+# usage; the repeats sit close together, so remembering the last few ids is enough.
+RECENT_IDS = 10
+
+
+def session_transcripts(transcript_path):
+    stem = os.path.splitext(transcript_path)[0]
+    return [transcript_path] + glob.glob(os.path.join(stem, "subagents", "*.jsonl"))
+
+
+def catch_up(rollup, paths, today):
+    # files not seen today belong to finished sessions; drop them so the rollup
+    # stays small (a resumed session just re-reads its file once)
+    files = {p: f for p, f in rollup.get("files", {}).items() if f.get("seen") == today}
+    for path in paths:
+        entry = files.setdefault(path, {"offset": 0, "in": 0, "out": 0, "ids": []})
+        entry["seen"] = today
+        if os.path.getsize(path) > entry["offset"]:
+            read_new_usage(path, entry)
+    return {"files": files}
+
+
+def read_new_usage(path, entry):
+    with open(path, "rb") as f:
+        f.seek(entry["offset"])
+        for line in f:
+            if not line.endswith(b"\n"):
+                break  # still being written; read it next refresh
+            entry["offset"] += len(line)
+            message = usage_message(line)
+            if message is None or message.get("id") in entry["ids"]:
+                continue
+            usage = message["usage"]
+            entry["in"] += sum(usage.get(k) or 0 for k in INPUT_KEYS)
+            entry["out"] += usage.get("output_tokens") or 0
+            entry["ids"] = (entry["ids"] + [message.get("id")])[-RECENT_IDS:]
+
+
+def usage_message(line):
+    if b'"usage"' not in line:
+        return None
+    try:
+        message = json.loads(line).get("message")
+    except Exception:
+        return None
+    return message if isinstance(message, dict) and isinstance(message.get("usage"), dict) else None
+
+
+def session_tokens(transcript_path):
+    if not transcript_path or not os.path.exists(transcript_path):
+        return None
+    try:
+        paths = session_transcripts(transcript_path)
+        today = str(datetime.now().date())
+        rollup = update_state(TOKEN_ROLLUP, lambda r: catch_up(r, paths, today))
+        entries = [rollup["files"][p] for p in paths]
+        return sum(e["in"] for e in entries), sum(e["out"] for e in entries)
+    except Exception:
+        return None
+
+
+def cost_label(data):
+    cost = (data.get("cost") or {}).get("total_cost_usd", 0) or 0
+    today = today_cost(data.get("session_id"), cost)
+    return f"{PEACH}{format_cost(cost)}{GRAY} session{RESET} {PEACH}{format_cost(today)}{GRAY} today{RESET}"
+
+
+def tokens_label(data):
+    totals = session_tokens(data.get("transcript_path"))
+    if totals is None:
+        return ""
+    tokens_in, tokens_out = totals
+    return f"{GRAY}{format_tokens(tokens_in)}↑ {format_tokens(tokens_out)}↓{RESET}"
+
+
+# Claude draws the status line a little in from the window edge and wraps a
+# line that is even one column too long, so pinned text stops this far short.
+EDGE_MARGIN = 4
+
+
+def visible_width(text):
+    # emoji and CJK take two columns, combining marks none, ANSI colours none
+    width = 0
+    for ch in ANSI_RE.sub("", text):
+        if unicodedata.combining(ch) or ch == "\ufe0f":
+            continue
+        width += 2 if unicodedata.east_asian_width(ch) in ("W", "F") else 1
+    return width
+
+
+def pin_right(left, right, separator):
+    # Claude passes the window width as COLUMNS; without it, or when the window
+    # is too narrow, the right part just follows the left one.
+    if not right:
+        return left
+    try:
+        columns = int(os.environ.get("COLUMNS", ""))
+    except ValueError:
+        return left + separator + right
+    pad = columns - EDGE_MARGIN - visible_width(left) - visible_width(right)
+    return left + (" " * pad if pad >= 2 else separator) + right
+
+
 def git_dirty(cwd):
     try:
         out = subprocess.run(
@@ -212,14 +391,11 @@ def main():
         dir_name = os.path.basename(current_dir) or '/'
 
         cost_data = data.get('cost', {})
-        total_cost = cost_data.get('total_cost_usd', 0) or 0
         lines_added = cost_data.get('total_lines_added', 0) or 0
         lines_removed = cost_data.get('total_lines_removed', 0) or 0
 
         context = data.get('context_window', {})
         used_percent = context.get('used_percentage', 0) or 0
-        total_input = context.get('total_input_tokens', 0) or 0
-        total_output = context.get('total_output_tokens', 0) or 0
 
         git_info = ""
         if os.path.exists('.git'):
@@ -239,8 +415,8 @@ def main():
         if git_info:
             components.append(git_info)
 
-        cost_str = format_cost(total_cost)
-        components.append(f"{SEP} {PEACH}💗 {cost_str}{RESET}")
+        cost_str = cost_label(data)
+        components.append(f"{SEP} {cost_str}")
 
         context_color = get_color_for_percentage(used_percent)
         context_bar = get_context_bar(used_percent, width=10)
@@ -253,9 +429,7 @@ def main():
             f"{SEP} {context_color}🌼 ctx{RESET} {context_bar} {context_color}{used_percent:.0f}%{RESET} {ctx_size}"
         )
 
-        input_str = format_tokens(total_input)
-        output_str = format_tokens(total_output)
-        components.append(f"{GRAY}({input_str}↑ {output_str}↓) ˚ʚɞ˚{RESET}")
+        tokens_str = tokens_label(data)
 
         line2 = [
             f"{PEACH}⏰ {format_duration(cost_data.get('total_duration_ms'))}{RESET}",
@@ -270,13 +444,15 @@ def main():
         style, color = load_config()
         if style == "petal":
             petal = f"{PINK} · {RESET}"
-            rows = [petal.join([
+            left = petal.join([
                 f"{BOLD}{HOT}🌸 {model_name}{RESET}",
                 f"{context_color}ctx{RESET} {context_bar} {context_color}{used_percent:.0f}%{RESET} {ctx_size}",
-                f"{PEACH}💗 {cost_str}{RESET}",
-            ])]
+                cost_str,
+            ])
+            rows = [pin_right(left, tokens_str, petal)]
         else:
-            rows = [" ".join(components), f" {SEP} ".join(line2)]
+            tokens = f"{GRAY}({RESET}{tokens_str}{GRAY}) ˚ʚɞ˚{RESET}" if tokens_str else ""
+            rows = [pin_right(" ".join(components), tokens, " "), f" {SEP} ".join(line2)]
         for row in rows:
             print(recolor(row, color))
 
