@@ -11,6 +11,7 @@ My Mac setup: Neovim (LazyVim), Zed, Ghostty, zsh.
 | `zed/settings.json`, `zed/keymap.json` | `~/.config/zed/` | Zed set up to feel like Cursor: Cursor keymap + multi-cursor, peek-style definition/references popup, Cursor Dark colours, Material icons, alt-q formats with Prettier |
 | `zshrc` | `~/.zshrc` | oh-my-zsh, autosuggestions, syntax highlighting, fzf, zoxide, `vi`/`vim` → nvim, prompt timer |
 | `.tmux.conf` | `~/.tmux.conf` | tmux config |
+| `.claude/scripts/status.py` | `~/.claude/scripts/status.py` | Claude Code status line: model + effort, folder, branch, cost, context bar, tokens, session time, mood. `python3 status.py --style cute\|petal` or `--color pink\|blossom\|sakura` to switch |
 | `Brewfile` | — | every brew/cask dependency |
 | `install.sh` | — | one-command bootstrap |
 
@@ -35,3 +36,19 @@ cd ~/dotfiles
 git add -A && git commit -m "update" && git push   # laptop A
 git pull && nvim --headless "+Lazy! restore" +qa   # laptop B
 ```
+
+## Just the Claude Code status line
+
+```sh
+mkdir -p ~/.claude/scripts
+curl -fsSL https://raw.githubusercontent.com/notshekhar/dotfiles/main/.claude/scripts/status.py \
+  -o ~/.claude/scripts/status.py
+```
+
+Then add this to `~/.claude/settings.json`:
+
+```json
+"statusLine": { "type": "command", "command": "python3 $HOME/.claude/scripts/status.py" }
+```
+
+Needs only `python3` and a terminal with true colour.

@@ -22,6 +22,25 @@ link() {
   echo "link    $dst -> $src"
 }
 
+# Point Claude Code's statusLine at the shared script, keeping every other
+# setting. Leaves an existing statusLine alone so a custom one isn't clobbered.
+enable_claude_statusline() {
+  python3 - "$HOME/.claude/settings.json" <<'EOF'
+import json, os, sys
+path = sys.argv[1]
+settings = json.load(open(path)) if os.path.exists(path) else {}
+if "statusLine" in settings:
+    print(f"ok      {path} already has a statusLine")
+    sys.exit()
+settings["statusLine"] = {"type": "command", "command": "python3 $HOME/.claude/scripts/status.py"}
+os.makedirs(os.path.dirname(path), exist_ok=True)
+with open(path, "w") as f:
+    json.dump(settings, f, indent=2)
+    f.write("\n")
+print(f"set     {path} statusLine")
+EOF
+}
+
 # --- Homebrew ---------------------------------------------------------------
 if ! command -v brew >/dev/null; then
   echo "Installing Homebrew..."
@@ -50,6 +69,10 @@ link "$DOTFILES/.tmux.conf" "$HOME/.tmux.conf"
 link "$DOTFILES/zed/settings.json" "$HOME/.config/zed/settings.json"
 link "$DOTFILES/zed/keymap.json" "$HOME/.config/zed/keymap.json"
 link "$DOTFILES/zed/tasks.json" "$HOME/.config/zed/tasks.json"
+# Claude Code keeps auth, history and personal settings in ~/.claude, so only
+# the status line script is shared; settings.json just gets pointed at it.
+link "$DOTFILES/.claude/scripts/status.py" "$HOME/.claude/scripts/status.py"
+enable_claude_statusline
 
 # --- nvim plugins + language servers ------------------------------------------
 echo "Installing nvim plugins (takes a minute on first run)..."
